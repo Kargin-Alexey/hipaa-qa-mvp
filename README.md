@@ -5,6 +5,29 @@ Given a user question, the service retrieves the most relevant sub-paragraphs fr
 document and asks an LLM to produce a grounded answer together with exact quotes and
 references to the original sub-paragraph / section.
 
+## Design principles
+
+Three rules frame this repo.
+
+1. **Layering.** Fixed dependency direction
+   `router → processor → pipeline → package manager → operations`, with an
+   optional per-package `processor` for pre/post-processing between a pipeline
+   and a manager. Error handling is confined to `operations.py`; every layer
+   above only propagates. See *Architecture: layers and conventions* below for
+   the full rules.
+2. **Scalability through composition.** Follows directly from (1): adding a
+   capability — another retrieval channel, a reranker, an extra LLM hop —
+   means dropping in a new package (`manager.py` + `operations.py`) and wiring
+   it into a performer. No upper layer needs to change, because no upper layer
+   knows about operations.
+3. **Any model, any provider via the OpenAI SDK + uniform JSON output.** All
+   LLM and embedding calls go through `openai.AsyncOpenAI` with a configurable
+   `base_url` + `api_key`, and every chat call uses the same contract:
+   `response_format={"type": "json_object"}` with the shape declared at the
+   end of each prompt. No tool-calling, no function-calling, no
+   provider-specific structured-output dialects — the only thing a backend
+   needs to support is chat-completions with JSON mode.
+
 ## Stack
 
 | Layer            | Technology                                                   |
@@ -30,188 +53,167 @@ User ──► cloudflared tunnel ──► nginx ─┬─► ui  (Gradio)  ─
                                                          └─► LLM Cloud API
 ```
 
-- `postgres` — `pgvector/pgvector:pg16`, persistent volume, `pg_isready` healthcheck.
-- `api` — FastAPI + uvicorn; internal only.
-- `ui` — Gradio; internal only. Talks to `api` at `http://api:8000`.
-- `nginx` — `nginx:1.27-alpine`; single public HTTP entry point. Routes `/api/*`
-  to `api`, everything else (including WebSockets and the `/gradio_api/file=` route
-  used by the embedded PDF viewer) to `ui`.
-- `tunnel` — `cloudflare/cloudflared:latest`; runs `cloudflared tunnel --url http://nginx:80`
-  and prints an anonymous `*.trycloudflare.com` public URL on startup. Retrieve it
-  with `docker compose logs tunnel`.
-
-Configuration lives in a single `.env` file consumed by both `docker-compose`
-and `pydantic-settings` (`POSTGRES_*`, `CHAT_*`, `EMBEDDING_*`, `NGINX_PORT`, and
-UI/API binding variables).
+Runtime configuration is a single `.env` file consumed by both `docker-compose`
+and `pydantic-settings` — see `.env.example` for the full set of variables.
 
 ## Architecture: layers and conventions
 
-The codebase follows the `module → pipelines → packages` pattern. The layering is **logical** (dependency direction), not
-deep physical nesting:
+Dependency direction is fixed:
 
-- A **module** is a top-level directory that contains both packages and a `pipelines/`
-  folder next to them. Here the single module is `algo/`.
-- A **package** is a directory with at most two files: `manager.py` and `operations.py`.
-  - `operations.py` — a flat file containing one or more `async def` functions. This is
-    the only place where `try/except` lives; each operation wraps its body, formats a
-    structured `detail` string and raises `fastapi.HTTPException` on failure.
-  - `manager.py` — a thin public API that imports only from its own `operations.py` and
-    composes operations into a higher-level async function. No error handling.
-  - `manager.py` may be omitted for packages that are a bag of pure helpers with no
-    orchestration — in that case `operations.py` is the public API of the package.
-- A **pipeline** is an `async def` function named `*_performer` living in
-  `algo/pipelines/`. A performer imports **only** package managers (or a package's
-  `operations.py` if the package has no manager) and never calls operations across
-  package boundaries directly.
-- A **processor** (`processor.py` inside a package) is optional. It is added only when
-  data flowing between a pipeline and a package manager needs pre- or post-processing
-  that does not belong to either side. None is needed for the MVP.
+    api/routers  →  api/processors  →  algo/pipelines  →  algo/<pkg>/manager  →  algo/<pkg>/operations
 
-Error handling rule:
+- **Router** (`api/routers/*.py`) — FastAPI endpoint; validates the payload
+  DTO and hands off to a processor.
+- **Processor** (`api/processors/*.py`) — adapts transport to the pipeline:
+  builds inputs from `app.state` + settings, calls the performer, translates
+  domain `RuntimeError` into `HTTPException`.
+- **Pipeline** (`algo/pipelines/*_performer.py`) — `async def *_performer`
+  that orchestrates package managers end-to-end. Imports only managers;
+  never reaches into `operations.py` across package boundaries.
+- **Package** (`algo/<name>/`) — unit of domain work. At most `manager.py`
+  over `operations.py`, plus an optional `processor.py` when data flowing
+  between a pipeline and a manager needs pre/post-processing that belongs
+  to neither side.
+  - `operations.py` — flat `async def` functions. **The only layer that does
+    `try/except`.** Each op wraps its body and raises `RuntimeError` with a
+    structured `Location - <module>. ... Error - <exc>.` message.
+  - `manager.py` — thin public API over `operations.py`. No error handling.
+    Omitted when the package is a bag of pure helpers.
 
-- Every function in `operations.py` wraps its body in `try/except` and raises
-  `HTTPException` with a `detail` message that includes the call site and the
-  request `uuid`.
-- `manager.py`, `*_performer.py` and `api/routers/*` never catch exceptions — they
-  propagate to FastAPI's default handler.
+Errors propagate upward unchanged through managers, performers and routers;
+the processor is the single place that maps `RuntimeError` → `HTTPException`.
 
 ## Repository layout
 
 ```
 hipaa-qa-mvp/
-├── docker/
-│   ├── api.Dockerfile
-│   ├── ui.Dockerfile
-│   └── nginx/
-│       └── nginx.conf           # reverse-proxy config for / (UI) and /api (API)
+├── docker/                          # Dockerfiles + nginx.conf
 ├── docker-compose.yml
 ├── .env.example
-├── requirements.txt
-├── requirements-ui.txt
-├── main.py                      # FastAPI app, lifespan (asyncpg pool + pgvector codec)
+├── requirements.txt, requirements-ui.txt
+├── main.py                          # FastAPI app; lifespan wires asyncpg pool,
+│                                    # pgvector codec, AsyncOpenAI clients,
+│                                    # prompt YAMLs, document_map (rag_context)
 │
 ├── api/
-│   ├── routers/
-│   │   ├── health.py            # GET  /api/v1/health
-│   │   ├── admin.py             # POST /api/v1/admin/init-db, /admin/ingest
-│   │   └── chat.py              # POST /api/v1/chat
-│   └── schemas.py               # pydantic DTOs
+│   ├── routers/                     # /api/v1/{health, chat, admin/{init-db, ingest}}
+│   ├── processors/                  # transport ↔ pipeline glue; RuntimeError → HTTPException
+│   └── schemas.py                   # pydantic DTOs
 │
 ├── ui/
-│   └── gradio_app.py
+│   └── gradio_app.py                # Gradio ChatInterface → POST /api/v1/chat
 │
 ├── core/
-│   ├── config.py                # pydantic-settings
-│   ├── db.py                    # create_pool(), pgvector codec registration
-│   ├── sql/
-│   │   ├── schema.sql           # DDL: extensions, tables, indexes
-│   │   └── queries/             # *.sql files consumed by operations
-│   └── prompts/
-│       └── qa_system.yaml       # system prompt for the QA pipeline
+│   ├── config.py                    # pydantic-settings
+│   ├── db.py                        # create_pool(), pgvector codec registration
+│   └── sql/
+│       ├── schema.sql               # DDL: extensions, tables, indexes
+│       └── queries/                 # vector_search / fts_search / chunks_by_ord / insert_chunks / truncate_chunks
 │
 └── algo/
-    ├── pdf_parser/              # manager.py + operations.py
-    ├── chunker/                 # manager.py + operations.py
-    ├── embedder/                # manager.py + operations.py
-    ├── indexer/                 # manager.py + operations.py (schema init + TRUNCATE/INSERT of chunks)
-    ├── retriever/               # manager.py + operations.py (embed / vector / lexical / fuse / expand)
-    ├── prompt_builder/          # manager.py + operations.py (format context, build messages)
-    ├── llm_engine/              # manager.py + operations.py (client, chat completion, structured parse)
-    ├── citation_formatter/      # manager.py + operations.py (resolve paths, render citations)
+    ├── types.py                     # shared dataclasses (SearchPlan, Hit, RetrievalConfig, …)
+    ├── pdf_parser/                  # PyMuPDF → hierarchical Part/Subpart/§/(a)/(1)/(i) blocks
+    ├── chunker/                     # one chunk per sub-paragraph, with path/page/ord
+    ├── embedder/                    # batched OpenAI-SDK embedding calls
+    ├── indexer/                     # TRUNCATE + bulk INSERT of chunks (idempotent)
+    ├── ontology_writer/             # writes toc_overall.json / toc_<part>.json for the UI
+    ├── retriever/                   # vector + FTS + RRF + neighbour expansion + subpart filter
+    ├── query_planner/               # validate LLM plan JSON → SearchPlan
+    ├── rag_context/                 # loads document_map + section→subpart map at startup
+    ├── prompt_manager/              # load YAML templates, fill vars, pick per-prompt LLM_DATA
+    │   └── storage/chat/            # query_planner.yaml, chat_answer.yaml
+    ├── prompt_parser/               # parse JSON LLM output, extract declared fields
+    ├── passage_scanner/             # extract enumeration markers from retrieved text
+    ├── llm_engine/                  # AsyncOpenAI chat.completions with JSON mode
     └── pipelines/
-        ├── init_db_performer.py
-        ├── ingest_performer.py
-        └── answer_performer.py
+        ├── chat_performer.py        # plan → retrieve → answer
+        └── ingest_performer.py      # parse → chunk → embed → index
 ```
 
 ## Data model
 
-Single table, fully denormalized — the service ingests exactly one document, so
-there is no need for document / section tables or chat-history persistence.
+For the MVP everything lives in a single denormalized `chunks` table — enough
+for one-document ingestion and readable end-to-end. For a real system the
+schema has to be derived from the shape and format of the source files and
+from the back-end flows that consume them (multi-document, per-tenant,
+versioning, chat history, etc.).
 
-- `chunks(id, ord unique, section_code, section_title, path, page, text, embedding vector(N), tsv tsvector)`
-  where `N` is the embedding dimension of the configured model (`EMBEDDING_DIM` in `.env`).
-
-Indexes:
-
-- `hnsw` on `chunks.embedding` with `vector_cosine_ops` — semantic search.
-- `gin` on `chunks.tsv` — lexical search via `websearch_to_tsquery`.
-- btree on `chunks.path` — anti-hallucination lookup for inline citations.
-- btree on `chunks.section_code` — pulling the full text of a §section.
-
-`path` stores the full hierarchical address of a sub-paragraph, for example
-`164.502(a)(1)(iii)`, which is the value cited back to the user. `ord` is a
-document-wide sequence number, so neighbour expansion is a simple
-`WHERE ord BETWEEN $1 - 1 AND $1 + 1`.
-
-Chat requests carry a `session_id` as an opaque client-side handle; the server
-does not persist chat history.
-
-## Pipelines
-
-### `init_db_performer(pool)`
-
-Runs `core/sql/schema.sql` once. Idempotent (`CREATE ... IF NOT EXISTS`).
-
-### `ingest_performer(pool, pdf_path)`
-
-1. `pdf_parser.manager.extract_hierarchy(pdf_path)` — PyMuPDF extracts text blocks per
-   page, drops table and image regions, then regex-based detection assigns every block
-   to the correct level of `Part → Subpart → § Section → (a) → (1) → (i)`.
-2. `chunker.manager.build_chunks(sections)` — one chunk per sub-paragraph; too-small
-   neighbours inside the same section are merged; too-large ones are split by
-   sentences with a small overlap. Every chunk keeps its full `path`, `page`,
-   `section_code`, `section_title` and a document-wide `ord`.
-3. `embedder.manager.embed_chunks(chunks)` — batched calls to the embedding model.
-4. `indexer.manager.replace_chunks(pool, chunks)` — `TRUNCATE chunks` followed by a
-   single `INSERT` of the new batch, making the pipeline idempotent.
-
-### `answer_performer(pool, session_id, message)`
-
-1. `retriever.manager.retrieve(pool, message)`:
-   - embed the query,
-   - run vector search (cosine, top-K) and lexical search (`websearch_to_tsquery`) in
-     parallel,
-   - fuse the two result lists with Reciprocal Rank Fusion,
-   - expand each top hit with its neighbour sub-paragraphs inside the same section —
-     critical for "quote the full text of §..." requests.
-2. `prompt_builder.manager.build(message, chunks)` — composes the messages. The system
-   prompt instructs the model to answer strictly from the provided context, to quote
-   the source verbatim when the user asks for exact text, and to embed each citation
-   inline in the answer using the canonical `§<section>(<para>)(<sub>)` form.
-3. `llm_engine.manager.complete(messages)` — chat completion with a JSON-schema
-   response format (for example `{"answer": "..."}`). The inline citations are
-   produced by the model inside the `answer` string, guided by the prompt; the JSON
-   wrapper is kept only to get a deterministic, machine-parseable envelope.
-4. `citation_formatter.manager.verify(pool, answer)` — extracts every §-citation
-   from the `answer` text with a regex, checks each one against `chunks.path` and
-   drops or flags citations that do not exist (anti-hallucination guard). Returns
-   the cleaned answer text.
-5. Return the DTO. The `session_id` is echoed back to the client unchanged; no
-   chat history is stored.
+DB access is intentionally simple: plain `asyncpg` + hand-written SQL files
+in `core/sql/queries/`, no ORM. Queries stay readable and reviewable.
 
 ## HTTP API (v1)
 
-```
-GET  /api/v1/health                 -> {"status": "ok", "db": "ok"}
+All endpoints live under `/api/v1`. Request/response shapes are defined by
+pydantic DTOs in `api/schemas.py`; what follows is an operational summary.
 
-POST /api/v1/admin/init-db          body: {}
-                                    -> {"applied": true}
+### `GET /api/v1/health`
 
-POST /api/v1/admin/ingest           body: {"pdf_path": "/data/hipaa-combined.pdf"}
-                                    -> {"chunks": M}
+Liveness + database reachability probe. Acquires a connection from the pool
+and runs `SELECT 1`.
 
-POST /api/v1/chat                   body: {"session_id": "uuid?", "message": "..."}
-                                    -> {"session_id": "uuid", "answer": "..."}
+- **200** — `{"status": "ok", "db": "ok"}`.
+- **503** — database unreachable (pool acquisition or `SELECT 1` failed).
 
-                                    Citations are embedded directly in `answer`
-                                    using the canonical §<section>(<para>)(<sub>)
-                                    form, for example §164.502(a)(1)(iii).
-```
+### `POST /api/v1/admin/init-db`
 
-The PDF is mounted into the `api` container as a read-only volume at
-`/data/hipaa-combined.pdf`, so ingestion is triggered by a single `curl` call after
-`docker compose up`.
+Applies `core/sql/schema.sql` to Postgres. Non-destructive and idempotent
+(`CREATE ... IF NOT EXISTS`), safe to call repeatedly.
+
+- **Request:** `{}`.
+- **Response:** `{"applied": true}`.
+- **Not a migration.** If the schema file changes after the first apply (new
+  columns, different `EMBEDDING_DIM`, altered indexes), the changes are
+  silently skipped — the table has to be dropped or migrated by hand.
+
+### `POST /api/v1/admin/ingest`
+
+Ingests one HIPAA PDF end-to-end. **Destructive** — replaces the corpus.
+
+- **Request:** `{"pdf_path": "/data/hipaa-combined.pdf"}` — path is resolved
+  inside the `api` container's filesystem, not the client's. The PDF is
+  mounted into the container as a read-only volume at `/data/`.
+- **Response:** `{"chunks": <N>, "toc_files": ["toc_overall.json", ...]}`.
+- **Flow:** parse PDF → write TOC ontology JSON files into `ONTOLOGIES_DIR`
+  → chunk sections → embed chunks → `TRUNCATE chunks` + bulk `INSERT` the
+  new batch. On success the in-memory `document_map` and section→subpart
+  map are rebuilt, so `/chat` picks up the new corpus without a restart.
+- **Prerequisite:** `/admin/init-db` must have been applied first.
+
+### `POST /api/v1/chat`
+
+Main RAG endpoint: one user turn → grounded answer with citations.
+
+- **Request:**
+  ```json
+  {
+    "session_id": "optional-uuid",
+    "messages": [
+      {"role": "user" | "assistant" | "system", "content": "..."}
+    ]
+  }
+  ```
+  `messages` carries the full conversation so far. The **last** message must
+  be `role=user` with non-empty content (otherwise **400**). `session_id` is
+  an opaque client-side handle, generated server-side if absent; the server
+  does **not** persist chat history — history is reconstructed from the
+  `messages` array on every call.
+- **Response:**
+  ```json
+  {
+    "session_id": "uuid",
+    "answer": "markdown-friendly text with inline (§ NNN.NNN, p. N) citations",
+    "citations": [
+      {"section_code": "164.502", "section_title": "...", "page": 42}
+    ]
+  }
+  ```
+  Inline citations live inside `answer` in the canonical
+  `(§ NNN.NNN, p. N)` form and are produced by the LLM. `citations` is a
+  deduplicated list of the retrieval hits that actually backed the answer
+  (one entry per distinct `section_code`), exposed for client-side features
+  like a source sidebar or a PDF-page jump — **optional to consume**: the
+  `answer` string is self-contained and a minimal client can ignore
+  `citations` entirely.
 
 ## Running (to be added as implementation lands)
 
@@ -223,14 +225,38 @@ The PDF is mounted into the `api` container as a read-only volume at
 6. `docker compose logs tunnel | grep trycloudflare` — copy the printed
    `https://<random>.trycloudflare.com` URL to share the app publicly over HTTPS.
 
-## Roadmap (implementation order)
+## Roadmap
 
-1. Skeleton: `docker-compose.yml`, Dockerfiles, `.env.example`, `requirements*.txt`,
-   `core/config.py`, `core/db.py`, `main.py` with `/api/v1/health`.
-2. `core/sql/schema.sql` + `indexer` package + `init_db_performer` + `POST /admin/init-db`.
-3. `pdf_parser` + `chunker` on the real PDF.
-4. `embedder` + `indexer.replace_chunks` + `ingest_performer` + `POST /admin/ingest`.
-5. `retriever` (vector + lexical + RRF + neighbour expansion) with raw SQL.
-6. `prompt_builder` + `llm_engine` + `citation_formatter` + `answer_performer` +
-   `POST /api/v1/chat`.
-7. Gradio `ChatInterface` wired to `POST /api/v1/chat`.
+Possible directions for the next iterations. Each item is a self-contained
+slice and can be picked up independently.
+
+- **Reliability hardening.** Error handling today is intentionally basic —
+  every `operations.py` wraps into a generic `RuntimeError`. Next step is a
+  richer domain exception hierarchy (retryable vs terminal, rate-limit vs
+  bad input vs upstream outage), targeted fallbacks on flaky links
+  (LLM / embedder / vector search), and a circuit breaker around the LLM
+  provider. Paired with a proper test suite: unit tests on pure helpers
+  and async contract tests with stubbed `AsyncOpenAI` / `asyncpg`.
+- **Multi-document / upload flow.** Today the corpus is exactly one
+  hard-mounted PDF. Next step: first-class file upload, multi-document
+  ingestion, per-document metadata and scoping. A substantial rework of
+  the retrieval side (schema, filters, per-document TOC, possibly
+  per-tenant), but by design it **should not touch the answer-generation
+  side**.
+- **Observability.** Two complementary layers:
+  - *Tracing* of LLM/embedding calls and pipeline stages via Langfuse or
+    MLflow — per-stage latency, token usage, prompt/response diffs,
+    retrieval stats over time. Lands in `llm_engine` and `retriever`.
+  - *Error & log shipping* to a monitoring system (Sentry or similar):
+    structured logs from the pipeline, wrapped `RuntimeError`s captured
+    with context (prompt name, plan, retrieval stats), alerting on
+    spikes and upstream outages.
+- **Prompt versioning.** Move prompts out of plain YAML in the repo into
+  stored versions with metadata (author, created_at, active/archived,
+  eval score). Pairs with observability —
+  every trace references the prompt version that produced it.
+- **System evaluation.** A reproducible quality harness in-repo: a curated
+  benchmark with reference answers, automatic scoring (retrieval
+  recall/precision @k, grounding, completeness, citation accuracy) and a
+  regression gate so prompt/retrieval changes land on evidence rather than
+  inspection.

@@ -50,6 +50,8 @@ coverage.xml
 .hypothesis/
 .pytest_cache/
 cover/
+iterations
+_run_iter.py
 
 # Translations
 *.mo

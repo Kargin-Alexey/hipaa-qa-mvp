@@ -12,6 +12,7 @@ import asyncpg
 from openai import AsyncOpenAI
 
 from algo.llm_engine import manager as llm_manager
+from algo.passage_scanner import manager as scanner_manager
 from algo.prompt_manager import manager as prompt_manager
 from algo.prompt_parser import manager as parser_manager
 from algo.query_planner import manager as planner_manager
@@ -83,7 +84,9 @@ async def perform_chat(
         section_to_subpart=section_to_subpart,
     )
 
-    # 3. Answer: feed retrieved passages back through the LLM.
+    # 3. Answer: scanner surfaces enumeration markers as a must-mention
+    # checklist for deterministic subclause coverage.
+    must_mention = await scanner_manager.format_subclause_hints(hits=hits)
     answer_messages = await prompt_manager.get_messages(
         prompts=prompts,
         language=language,
@@ -94,6 +97,7 @@ async def perform_chat(
             "history": history,
             "passages": prompt_manager.format_passages(hits=hits),
             "document_map": document_map,
+            "must_mention": must_mention,
         },
     )
     answer_llm_data = await prompt_manager.get_llm_data(

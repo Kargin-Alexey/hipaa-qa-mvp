@@ -27,7 +27,6 @@ class Settings(BaseSettings):
 
     chat_api_key: str = ""
     chat_base_url: str = "https://openrouter.ai/api/v1"
-    chat_model: str = "google/gemini-3-flash-preview"
 
     embedding_api_key: str = ""
     embedding_base_url: str = "https://api.openai.com/v1"
